@@ -21,17 +21,57 @@ HEADERS = {
 STAT_COLUMNS = ["PTS", "TRB", "AST", "STL", "BLK", "TOV"]
 
 
-def _fix_encoding(value) -> str:
+def _normalise_player_name(value) -> str:
     if pd.isna(value):
         return ""
 
-    return unicodedata.normalize("NFC", str(value))
-
-
-def _normalise_player_name(value) -> str:
-    text = _fix_encoding(value)
+    text = unicodedata.normalize("NFC", str(value))
     text = text.replace("*", "")
     return re.sub(r"\s+", " ", text).strip()
+
+
+def _clean_columns(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.copy()
+
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = [str(col[-1]).strip() for col in df.columns]
+
+    df.columns = [
+        re.sub(r"\s+", " ", str(col)).strip()
+        for col in df.columns
+    ]
+
+    return df
+
+
+def _standardise_team_column(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.copy()
+
+    aliases = [
+        "Tm", "TM", "Team", "TEAM",
+        "Team_ID", "team", "team_id"
+    ]
+
+    for column in aliases:
+        if column in df.columns:
+            if column != "Tm":
+                df = df.rename(columns={column: "Tm"})
+            break
+
+    if "Tm" in df.columns:
+        df["Tm"] = (
+            df["Tm"]
+            .astype(str)
+            .str.strip()
+            .str.upper()
+        )
+
+        df.loc[
+            df["Tm"].isin(["NAN", "NONE", ""]),
+            "Tm"
+        ] = pd.NA
+
+    return df
 
 
 def _find_table(html: str, table_id: str):
@@ -72,62 +112,6 @@ def _find_table(html: str, table_id: str):
         )
 
     return table
-
-
-def _clean_columns(df: pd.DataFrame) -> pd.DataFrame:
-    df = df.copy()
-
-    if isinstance(df.columns, pd.MultiIndex):
-        df.columns = [
-            str(col[-1]).strip()
-            for col in df.columns
-        ]
-
-    df.columns = [
-        re.sub(r"\s+", " ", str(col)).strip()
-        for col in df.columns
-    ]
-
-    return df
-
-
-def _standardise_team_column(df: pd.DataFrame) -> pd.DataFrame:
-    """
-    Uniformiza os diferentes nomes possíveis da coluna da equipa.
-    """
-
-    df = df.copy()
-
-    aliases = [
-        "Tm",
-        "TM",
-        "Team",
-        "TEAM",
-        "Team_ID",
-        "team",
-        "team_id",
-    ]
-
-    for column in aliases:
-        if column in df.columns:
-            if column != "Tm":
-                df = df.rename(columns={column: "Tm"})
-            break
-
-    if "Tm" in df.columns:
-        df["Tm"] = (
-            df["Tm"]
-            .astype(str)
-            .str.strip()
-            .str.upper()
-        )
-
-        df.loc[
-            df["Tm"].isin(["NAN", "NONE", ""]),
-            "Tm"
-        ] = pd.NA
-
-    return df
 
 
 def _request_page(url: str):
@@ -245,6 +229,37 @@ def load_rookie_names(season: int) -> set[str]:
     )
 
 
+def _estimate_possessions(row) -> float:
+    """
+    Estima as posses através dos totais e dos valores por 100 posses.
+    Usa o primeiro indicador disponível e diferente de zero.
+    """
+
+    for stat in STAT_COLUMNS:
+        total_col = f"{stat}_total"
+        rate_col = f"{stat}_rate"
+
+        total = pd.to_numeric(
+            row.get(total_col),
+            errors="coerce"
+        )
+
+        rate = pd.to_numeric(
+            row.get(rate_col),
+            errors="coerce"
+        )
+
+        if (
+            pd.notna(total)
+            and pd.notna(rate)
+            and total > 0
+            and rate > 0
+        ):
+            return float(total / rate * 100)
+
+    return float("nan")
+
+
 def _prepare_competition(
     season: int,
     competition: str
@@ -282,45 +297,20 @@ def _prepare_competition(
             inplace=True
         )
 
-    # Verificar se a informação das equipas está disponível.
-    has_team_totals = "Tm" in totals.columns
-    has_team_per100 = "Tm" in per100.columns
-
-    if not has_team_totals and not has_team_per100:
+    if "Tm" not in totals.columns or "Tm" not in per100.columns:
         raise RuntimeError(
-            "Não foi encontrada a coluna da equipa nas tabelas "
-            "do Basketball-Reference. "
-            f"Colunas da tabela de totais: {list(totals.columns)}. "
-            f"Colunas da tabela por 100 posses: {list(per100.columns)}."
+            "Não foi encontrada a coluna Tm nas tabelas "
+            "de totais e por 100 posses."
         )
 
-    # Quando ambas as tabelas têm equipa, cruzar jogador + equipa.
-    # Isto mantém as linhas individuais de cada equipa e a linha TOT.
-    if has_team_totals and has_team_per100:
-        merge_keys = ["Player", "Tm"]
-    else:
-        merge_keys = ["Player"]
-
+    # Cruzar por jogador e equipa para manter os dados individuais
+    # de cada equipa em que o jogador participou.
     merged = totals.merge(
         per100,
-        on=merge_keys,
+        on=["Player", "Tm"],
         suffixes=("_total", "_rate"),
         how="inner"
     )
-
-    # Recuperar a coluna da equipa, mesmo que só existisse
-    # numa das duas tabelas originais.
-    if "Tm" not in merged.columns:
-        if "Tm_total" in merged.columns:
-            merged["Tm"] = merged["Tm_total"]
-        elif "Tm_rate" in merged.columns:
-            merged["Tm"] = merged["Tm_rate"]
-
-    if "Tm" not in merged.columns:
-        raise RuntimeError(
-            "A coluna da equipa desapareceu durante o cruzamento "
-            "das tabelas."
-        )
 
     merged["Tm"] = (
         merged["Tm"]
@@ -328,6 +318,18 @@ def _prepare_competition(
         .str.strip()
         .str.upper()
     )
+
+    # Excluir linhas agregadas da época.
+    # Queremos apenas as equipas reais, como DAL e LAL.
+    merged = merged[
+        ~merged["Tm"].isin(["TOT", "2TM", "3TM", "4TM", "5TM"])
+    ].copy()
+
+    if merged.empty:
+        raise RuntimeError(
+            f"Não foram encontradas linhas individuais por equipa "
+            f"na época {season}, competição {competition}."
+        )
 
     for col in ["MP", "G", "Age"]:
         total_col = f"{col}_total"
@@ -344,47 +346,30 @@ def _prepare_competition(
                 errors="coerce"
             )
 
-    rate_name_map = {
-        "PTS": ["PTS_rate", "PTS_y"],
-        "TRB": ["TRB_rate", "TRB_y"],
-        "AST": ["AST_rate", "AST_y"],
-        "STL": ["STL_rate", "STL_y"],
-        "BLK": ["BLK_rate", "BLK_y"],
-        "TOV": ["TOV_rate", "TOV_y"],
-    }
+    for stat in STAT_COLUMNS:
+        total_col = f"{stat}_total"
+        rate_col = f"{stat}_rate"
 
-    for stat, candidates in rate_name_map.items():
-        col = next(
-            (
-                candidate
-                for candidate in candidates
-                if candidate in merged.columns
-            ),
-            None
+        if total_col not in merged.columns:
+            merged[total_col] = pd.NA
+
+        if rate_col not in merged.columns:
+            merged[rate_col] = pd.NA
+
+        merged[total_col] = pd.to_numeric(
+            merged[total_col],
+            errors="coerce"
         )
 
-        if col is None:
-            merged[f"{stat}_per100"] = pd.NA
-        else:
-            merged[f"{stat}_per100"] = pd.to_numeric(
-                merged[col],
-                errors="coerce"
-            )
+        merged[rate_col] = pd.to_numeric(
+            merged[rate_col],
+            errors="coerce"
+        )
 
-    required = [
-        f"{stat}_per100"
-        for stat in STAT_COLUMNS
-    ]
-
-    merged = merged.dropna(subset=required)
-
-    merged["X Rating"] = (
-        merged["PTS_per100"]
-        + merged["TRB_per100"]
-        + merged["AST_per100"]
-        + merged["STL_per100"]
-        + merged["BLK_per100"]
-        - merged["TOV_per100"]
+    # Estimar as posses de cada linha.
+    merged["Possessions"] = merged.apply(
+        _estimate_possessions,
+        axis=1
     )
 
     merged["Competition"] = (
@@ -394,6 +379,110 @@ def _prepare_competition(
     )
 
     return merged
+
+
+def _combine_competitions(
+    frames: list[pd.DataFrame]
+) -> pd.DataFrame:
+    """
+    Junta Regular Season e Playoffs por jogador e equipa.
+    Soma os totais e as posses antes de calcular o X Rating.
+    """
+
+    combined = pd.concat(
+        frames,
+        ignore_index=True,
+        sort=False
+    )
+
+    # Garantir que só existem equipas individuais.
+    combined["Tm"] = (
+        combined["Tm"]
+        .astype(str)
+        .str.strip()
+        .str.upper()
+    )
+
+    combined = combined[
+        ~combined["Tm"].isin(["TOT", "2TM", "3TM", "4TM", "5TM"])
+    ].copy()
+
+    numeric_columns = [
+        "MP",
+        "G",
+        "Possessions"
+    ] + [
+        f"{stat}_total"
+        for stat in STAT_COLUMNS
+    ]
+
+    for col in numeric_columns:
+        if col in combined.columns:
+            combined[col] = pd.to_numeric(
+                combined[col],
+                errors="coerce"
+            )
+
+    aggregation = {
+        col: "sum"
+        for col in numeric_columns
+        if col in combined.columns
+    }
+
+    # Manter a idade mais recente disponível.
+    if "Age" in combined.columns:
+        aggregation["Age"] = "max"
+
+    result = (
+        combined
+        .groupby(
+            ["Player", "Tm"],
+            as_index=False,
+            dropna=False
+        )
+        .agg(aggregation)
+    )
+
+    # Calcular os valores por 100 posses usando os totais
+    # combinados de Regular Season e Playoffs.
+    for stat in STAT_COLUMNS:
+        total_col = f"{stat}_total"
+        rate_col = f"{stat}_per100"
+
+        if total_col not in result.columns:
+            result[total_col] = pd.NA
+
+        result[rate_col] = (
+            result[total_col]
+            / result["Possessions"]
+            * 100
+        )
+
+    required = [
+        f"{stat}_per100"
+        for stat in STAT_COLUMNS
+    ]
+
+    result = result.dropna(
+        subset=required + ["Possessions"]
+    )
+
+    result = result[
+        result["Possessions"] > 0
+    ].copy()
+
+    result["X Rating"] = (
+        result["PTS_per100"]
+        + result["TRB_per100"]
+        + result["AST_per100"]
+        + result["STL_per100"]
+        + result["BLK_per100"]
+        - result["TOV_per100"]
+    )
+
+    result["Competition"] = "Regular Season + Playoffs"
+
+    return result
 
 
 def load_season(
@@ -420,10 +509,4 @@ def load_season(
             ):
                 raise
 
-    combined = pd.concat(
-        frames,
-        ignore_index=True,
-        sort=False
-    )
-
-    return combined
+    return _combine_competitions(frames)
