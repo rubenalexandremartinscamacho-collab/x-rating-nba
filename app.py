@@ -16,6 +16,21 @@ st.caption(
 )
 
 # -------------------------
+# LISTA DE ÉPOCAS
+# -------------------------
+
+# 1977-78 é a primeira época com as estatísticas
+# necessárias à fórmula X suficientemente completas.
+
+season_options = ["Época atual"]
+
+for year in range(2025, 1976, -1):
+    season_options.append(
+        f"{year}-{str(year + 1)[-2:]}"
+    )
+
+
+# -------------------------
 # FILTROS
 # -------------------------
 
@@ -24,14 +39,7 @@ with st.sidebar:
 
     season_label = st.selectbox(
         "Época",
-        [
-            "Época atual",
-            "2026-27",
-            "2025-26",
-            "2024-25",
-            "2023-24",
-            "2022-23"
-        ],
+        season_options,
         index=0
     )
 
@@ -56,12 +64,12 @@ with st.sidebar:
 
     st.caption(
         "Os dados são recolhidos a partir das tabelas públicas "
-        "do Basketball-Reference. O site pode limitar pedidos automáticos."
+        "do Basketball-Reference."
     )
 
 
 # -------------------------
-# ÉPOCA
+# DEFINIR ÉPOCA
 # -------------------------
 
 if season_label == "Época atual":
@@ -90,7 +98,7 @@ def get_rookies(season):
 
 
 # -------------------------
-# ATUALIZAR DADOS
+# ATUALIZAR
 # -------------------------
 
 if st.button("Atualizar dados", type="primary"):
@@ -99,7 +107,7 @@ if st.button("Atualizar dados", type="primary"):
 
 
 # -------------------------
-# RECOLHA DE DADOS
+# OBTER DADOS
 # -------------------------
 
 try:
@@ -142,13 +150,6 @@ if rookie_only:
             df["Player"].isin(rookie_names)
         ].copy()
 
-        if df.empty:
-            st.warning(
-                "Não foram encontrados rookies com estatísticas "
-                "nesta época e com os filtros selecionados."
-            )
-            st.stop()
-
     except Exception as exc:
         st.error(
             "Não foi possível obter a lista de rookies."
@@ -162,63 +163,85 @@ if rookie_only:
 # -------------------------
 
 if "MP" in df.columns:
+    df["MP"] = pd.to_numeric(
+        df["MP"],
+        errors="coerce"
+    )
+
     df = df[
-        pd.to_numeric(
-            df["MP"],
-            errors="coerce"
-        ).fillna(0) >= min_minutes
+        df["MP"].fillna(0) >= min_minutes
     ]
 
 
 # -------------------------
-# FILTRO DE EQUIPA
+# ESCOLHA DE EQUIPA
 # -------------------------
 
 if "Tm" in df.columns:
 
-    teams = (
-        ["Todas"]
-        + sorted(
-            df["Tm"]
-            .dropna()
-            .astype(str)
-            .unique()
-            .tolist()
-        )
+    # Excluir TOT da lista de equipas.
+    # TOT representa o total do jogador na época,
+    # não uma equipa real.
+    real_teams = (
+        df.loc[
+            df["Tm"].notna()
+            & df["Tm"].ne("TOT")
+            & df["Tm"].ne("—"),
+            "Tm"
+        ]
+        .astype(str)
+        .unique()
+        .tolist()
     )
 
+    teams = ["Todas"] + sorted(real_teams)
+
     selected_team = st.sidebar.selectbox(
-        "Equipa",
+        "Equipa a analisar",
         teams
     )
 
     if selected_team != "Todas":
+
+        # Mostrar apenas a linha correspondente à equipa.
         df = df[
             df["Tm"].astype(str) == selected_team
-        ]
+        ].copy()
+
+    else:
+        # Na vista geral, utilizar a linha TOT quando existe.
+        # Caso contrário, utilizar a linha da equipa.
+        df["_is_tot"] = df["Tm"].astype(str).eq("TOT")
+
+        df = (
+            df.sort_values(
+                ["_is_tot", "MP"],
+                ascending=[False, False]
+            )
+            .drop_duplicates(
+                subset=["Player", "Competition"],
+                keep="first"
+            )
+            .drop(columns=["_is_tot"])
+        )
 
 
 # -------------------------
-# VERIFICAR X RATING
+# VERIFICAR RESULTADOS
 # -------------------------
-
-if "X Rating" not in df.columns:
-    st.error(
-        "A coluna X Rating não foi calculada."
-    )
-
-    st.write(
-        "Colunas recebidas:",
-        list(df.columns)
-    )
-
-    st.stop()
-
 
 if df.empty:
     st.warning(
         "Nenhum jogador corresponde aos filtros selecionados."
     )
+    st.stop()
+
+
+if "X Rating" not in df.columns:
+    st.error(
+        "A coluna X Rating não foi calculada."
+    )
+    st.write("Colunas recebidas:", list(df.columns))
     st.stop()
 
 
@@ -242,15 +265,6 @@ df.insert(
 # MOSTRAR RESULTADOS
 # -------------------------
 
-st.subheader(
-    f"Ranking — {len(df)} jogadores"
-)
-
-st.caption(
-    f"Época {season_name} | "
-    f"{'Regular Season + Playoffs' if include_playoffs else 'Regular Season'}"
-)
-
 display_cols = [
     col
     for col in [
@@ -258,10 +272,20 @@ display_cols = [
         "Player",
         "Tm",
         "MP",
-        "X Rating"
+        "X Rating",
+        "Competition"
     ]
     if col in df.columns
 ]
+
+st.subheader(
+    f"Ranking — {len(df)} jogadores"
+)
+
+st.caption(
+    f"Época {season_name} | "
+    f"Equipa: {selected_team if 'selected_team' in locals() else 'Todas'}"
+)
 
 st.dataframe(
     df[display_cols].style.format(
@@ -304,25 +328,36 @@ with st.expander("Sobre o cálculo e limitações"):
         PTS/100 poss + TRB/100 poss + AST/100 poss
         + STL/100 poss + BLK/100 poss − TOV/100 poss.
 
+        **Temporadas:**
+
+        Estão disponíveis as épocas desde 1977-78 até 2026-27.
+        A disponibilidade efetiva depende da existência de dados
+        publicados pelo Basketball-Reference.
+
+        **Equipas:**
+
+        Na opção Todas, os jogadores que mudaram de equipa
+        aparecem uma única vez, usando a linha TOT quando existe.
+
+        Ao selecionar uma equipa, são utilizadas as estatísticas
+        específicas desse jogador nessa equipa.
+
         **Rookies:**
 
         A identificação é feita através da lista de rookies
-        publicada pelo Basketball-Reference para a época selecionada.
+        publicada pelo Basketball-Reference.
 
-        **Nomes:**
+        **Playoffs:**
 
-        A aplicação utiliza codificação UTF-8 e normalização
-        Unicode para preservar caracteres especiais.
+        Quando incluídos, os resultados de Regular Season e
+        Playoffs são apresentados separadamente.
 
         **Limitações:**
 
-        Esta versão calcula classificações por época.
-        O ranking histórico de carreira, com agregação de
-        Regular Season e Playoffs, ainda necessita de implementação
-        e validação.
+        O ranking histórico de carreira ainda necessita de
+        implementação e validação.
 
-        Estatísticas históricas de roubos de bola, desarmes e
-        turnovers não existem para todas as épocas antigas.
-        Não são preenchidas artificialmente com zero.
+        As estatísticas antigas que não existem não são
+        preenchidas artificialmente com zero.
         """
     )
