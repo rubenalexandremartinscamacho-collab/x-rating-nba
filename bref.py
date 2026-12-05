@@ -20,8 +20,6 @@ STAT_COLUMNS = ["PTS", "TRB", "AST", "STL", "BLK", "TOV"]
 
 
 def _find_table(html, table_id):
-    # Algumas tabelas do Basketball-Reference estão
-    # escondidas dentro de comentários HTML.
     html = html.replace("<!--", "").replace("-->", "")
 
     soup = BeautifulSoup(html, "html.parser")
