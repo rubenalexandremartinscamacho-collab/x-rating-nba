@@ -19,27 +19,27 @@ HEADERS = {
 STAT_COLUMNS = ["PTS", "TRB", "AST", "STL", "BLK", "TOV"]
 
 
-def _find_table(html: str, table_id: str) -> pd.DataFrame:
+def _find_table(html, table_id):
+    # Algumas tabelas do Basketball-Reference estão
+    # escondidas dentro de comentários HTML.
+    html = html.replace("<!--", "").replace("-->", "")
+
     soup = BeautifulSoup(html, "html.parser")
     table = soup.find("table", id=table_id)
 
     if table is None:
-        for comment in soup.find_all(string=lambda value: isinstance(value, Comment)):
-            if table_id in comment:
-                fragment = BeautifulSoup(str(comment), "html.parser")
-                table = fragment.find("table", id=table_id)
-                if table is not None:
-                    break
+        available = [
+            t.get("id")
+            for t in soup.find_all("table")
+            if t.get("id")
+        ]
+        raise RuntimeError(
+            f"Tabela '{table_id}' não encontrada. "
+            f"Tabelas disponíveis: {available}"
+        )
 
-    if table is None:
-        raise RuntimeError(f"A tabela '{table_id}' não foi encontrada na página.")
-
-    frames = pd.read_html(StringIO(str(table)))
-    if not frames:
-        raise RuntimeError(f"Não foi possível ler a tabela '{table_id}'.")
-    return frames[0]
-
-
+    return table
+    
 def _clean_columns(df: pd.DataFrame) -> pd.DataFrame:
     df = df.copy()
     if isinstance(df.columns, pd.MultiIndex):
