@@ -25,18 +25,7 @@ def _fix_encoding(value) -> str:
     if pd.isna(value):
         return ""
 
-    text = str(value)
-
-    if any(marker in text for marker in ("Ã", "Â", "Ä", "Å", "â", "�")):
-        for encoding in ("cp1252", "latin-1"):
-            try:
-                fixed = text.encode(encoding).decode("utf-8")
-                text = fixed
-                break
-            except (UnicodeEncodeError, UnicodeDecodeError):
-                continue
-
-    return unicodedata.normalize("NFC", text)
+    return unicodedata.normalize("NFC", str(value))
 
 
 def _normalise_player_name(value) -> str:
@@ -61,7 +50,6 @@ def _find_table(html: str, table_id: str):
 
     if table is None:
         available = []
-
         sources = [soup]
 
         for comment in soup.find_all(
@@ -90,12 +78,54 @@ def _clean_columns(df: pd.DataFrame) -> pd.DataFrame:
     df = df.copy()
 
     if isinstance(df.columns, pd.MultiIndex):
-        df.columns = [str(col[-1]) for col in df.columns]
+        df.columns = [
+            str(col[-1]).strip()
+            for col in df.columns
+        ]
 
     df.columns = [
         re.sub(r"\s+", " ", str(col)).strip()
         for col in df.columns
     ]
+
+    return df
+
+
+def _standardise_team_column(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Uniformiza os diferentes nomes possíveis da coluna da equipa.
+    """
+
+    df = df.copy()
+
+    aliases = [
+        "Tm",
+        "TM",
+        "Team",
+        "TEAM",
+        "Team_ID",
+        "team",
+        "team_id",
+    ]
+
+    for column in aliases:
+        if column in df.columns:
+            if column != "Tm":
+                df = df.rename(columns={column: "Tm"})
+            break
+
+    if "Tm" in df.columns:
+        df["Tm"] = (
+            df["Tm"]
+            .astype(str)
+            .str.strip()
+            .str.upper()
+        )
+
+        df.loc[
+            df["Tm"].isin(["NAN", "NONE", ""]),
+            "Tm"
+        ] = pd.NA
 
     return df
 
@@ -125,10 +155,13 @@ def _get_table(
     table_type: str
 ) -> pd.DataFrame:
 
-    suffix = "per_poss" if table_type == "per_poss" else "totals"
+    suffix = (
+        "per_poss"
+        if table_type == "per_poss"
+        else "totals"
+    )
 
     url = f"{BASE}/{competition}/NBA_{season}_{suffix}.html"
-
     response = _request_page(url)
 
     if table_type == "per_poss":
@@ -142,8 +175,12 @@ def _get_table(
         try:
             table = _find_table(response.text, table_id)
 
-            return _clean_columns(
-                pd.read_html(StringIO(str(table)))[0]
+            df = pd.read_html(
+                StringIO(str(table))
+            )[0]
+
+            return _standardise_team_column(
+                _clean_columns(df)
             )
 
         except RuntimeError as exc:
@@ -213,16 +250,25 @@ def _prepare_competition(
     competition: str
 ) -> pd.DataFrame:
 
-    per100 = _get_table(season, competition, "per_poss")
+    per100 = _get_table(
+        season,
+        competition,
+        "per_poss"
+    )
 
     time.sleep(3)
 
-    totals = _get_table(season, competition, "totals")
+    totals = _get_table(
+        season,
+        competition,
+        "totals"
+    )
 
     for frame in (per100, totals):
         if "Player" not in frame.columns:
             raise RuntimeError(
-                "A tabela recebida não contém a coluna Player."
+                "A tabela recebida não contém a coluna Player. "
+                f"Colunas disponíveis: {list(frame.columns)}"
             )
 
         frame["Player"] = frame["Player"].map(
@@ -236,15 +282,21 @@ def _prepare_competition(
             inplace=True
         )
 
-        if "Tm" in frame.columns:
-            frame["Tm"] = frame["Tm"].astype(str).str.strip()
+    # Verificar se a informação das equipas está disponível.
+    has_team_totals = "Tm" in totals.columns
+    has_team_per100 = "Tm" in per100.columns
 
-    # IMPORTANTE:
-    # Mantemos as linhas das equipas e a linha TOT.
-    # Assim, os jogadores transferidos podem aparecer
-    # individualmente em cada equipa.
+    if not has_team_totals and not has_team_per100:
+        raise RuntimeError(
+            "Não foi encontrada a coluna da equipa nas tabelas "
+            "do Basketball-Reference. "
+            f"Colunas da tabela de totais: {list(totals.columns)}. "
+            f"Colunas da tabela por 100 posses: {list(per100.columns)}."
+        )
 
-    if "Tm" in totals.columns and "Tm" in per100.columns:
+    # Quando ambas as tabelas têm equipa, cruzar jogador + equipa.
+    # Isto mantém as linhas individuais de cada equipa e a linha TOT.
+    if has_team_totals and has_team_per100:
         merge_keys = ["Player", "Tm"]
     else:
         merge_keys = ["Player"]
@@ -256,16 +308,27 @@ def _prepare_competition(
         how="inner"
     )
 
-    # Garantir que a coluna Tm está disponível.
+    # Recuperar a coluna da equipa, mesmo que só existisse
+    # numa das duas tabelas originais.
     if "Tm" not in merged.columns:
         if "Tm_total" in merged.columns:
             merged["Tm"] = merged["Tm_total"]
         elif "Tm_rate" in merged.columns:
             merged["Tm"] = merged["Tm_rate"]
-        else:
-            merged["Tm"] = "—"
 
-    # Recuperar informação geral dos jogadores.
+    if "Tm" not in merged.columns:
+        raise RuntimeError(
+            "A coluna da equipa desapareceu durante o cruzamento "
+            "das tabelas."
+        )
+
+    merged["Tm"] = (
+        merged["Tm"]
+        .astype(str)
+        .str.strip()
+        .str.upper()
+    )
+
     for col in ["MP", "G", "Age"]:
         total_col = f"{col}_total"
         rate_col = f"{col}_rate"
@@ -281,7 +344,6 @@ def _prepare_competition(
                 errors="coerce"
             )
 
-    # Estatísticas por 100 posses.
     rate_name_map = {
         "PTS": ["PTS_rate", "PTS_y"],
         "TRB": ["TRB_rate", "TRB_y"],
