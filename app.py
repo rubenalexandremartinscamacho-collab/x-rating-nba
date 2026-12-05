@@ -15,24 +15,13 @@ st.caption(
     "dados do Basketball-Reference"
 )
 
-# -------------------------
-# LISTA DE ÉPOCAS
-# -------------------------
-
-# 1977-78 é a primeira época com as estatísticas
-# necessárias à fórmula X suficientemente completas.
-
+# Épocas disponíveis
 season_options = ["Época atual"]
 
 for year in range(2025, 1976, -1):
     season_options.append(
         f"{year}-{str(year + 1)[-2:]}"
     )
-
-
-# -------------------------
-# FILTROS
-# -------------------------
 
 with st.sidebar:
     st.header("Filtros")
@@ -67,11 +56,6 @@ with st.sidebar:
         "do Basketball-Reference."
     )
 
-
-# -------------------------
-# DEFINIR ÉPOCA
-# -------------------------
-
 if season_label == "Época atual":
     season = 2027
 else:
@@ -79,10 +63,6 @@ else:
 
 season_name = f"{season - 1}-{str(season)[-2:]}"
 
-
-# -------------------------
-# CACHE
-# -------------------------
 
 @st.cache_data(ttl=60 * 60 * 12, show_spinner=False)
 def get_data(season, include_playoffs):
@@ -97,36 +77,29 @@ def get_rookies(season):
     return load_rookie_names(season)
 
 
-# -------------------------
-# ATUALIZAR
-# -------------------------
-
 if st.button("Atualizar dados", type="primary"):
     st.cache_data.clear()
     st.rerun()
 
 
-# -------------------------
-# OBTER DADOS
-# -------------------------
-
 try:
     with st.spinner(
         f"A obter os dados da época {season_name}..."
     ):
-        df = get_data(season, include_playoffs)
+        df = get_data(
+            season,
+            include_playoffs
+        )
 
 except Exception as exc:
     st.error(
         "Não foi possível obter os dados do Basketball-Reference."
     )
     st.exception(exc)
-
     st.info(
         "Verifica se a página da época está disponível "
         "e tenta novamente mais tarde."
     )
-
     st.stop()
 
 
@@ -137,10 +110,7 @@ if df.empty:
     st.stop()
 
 
-# -------------------------
-# FILTRO DE ROOKIES
-# -------------------------
-
+# Filtro de rookies
 if rookie_only:
     try:
         with st.spinner("A identificar os rookies..."):
@@ -158,10 +128,7 @@ if rookie_only:
         st.stop()
 
 
-# -------------------------
-# FILTRO DE MINUTOS
-# -------------------------
-
+# Filtro de minutos
 if "MP" in df.columns:
     df["MP"] = pd.to_numeric(
         df["MP"],
@@ -170,23 +137,19 @@ if "MP" in df.columns:
 
     df = df[
         df["MP"].fillna(0) >= min_minutes
-    ]
+    ].copy()
 
 
-# -------------------------
-# ESCOLHA DE EQUIPA
-# -------------------------
+# Filtro de equipa
+selected_team = "Todas"
 
 if "Tm" in df.columns:
-
-    # Excluir TOT da lista de equipas.
-    # TOT representa o total do jogador na época,
-    # não uma equipa real.
     real_teams = (
         df.loc[
             df["Tm"].notna()
-            & df["Tm"].ne("TOT")
-            & df["Tm"].ne("—"),
+            & ~df["Tm"].astype(str).isin(
+                ["TOT", "2TM", "3TM", "4TM", "5TM", "—"]
+            ),
             "Tm"
         ]
         .astype(str)
@@ -202,33 +165,10 @@ if "Tm" in df.columns:
     )
 
     if selected_team != "Todas":
-
-        # Mostrar apenas a linha correspondente à equipa.
         df = df[
             df["Tm"].astype(str) == selected_team
         ].copy()
 
-    else:
-        # Na vista geral, utilizar a linha TOT quando existe.
-        # Caso contrário, utilizar a linha da equipa.
-        df["_is_tot"] = df["Tm"].astype(str).eq("TOT")
-
-        df = (
-            df.sort_values(
-                ["_is_tot", "MP"],
-                ascending=[False, False]
-            )
-            .drop_duplicates(
-                subset=["Player", "Competition"],
-                keep="first"
-            )
-            .drop(columns=["_is_tot"])
-        )
-
-
-# -------------------------
-# VERIFICAR RESULTADOS
-# -------------------------
 
 if df.empty:
     st.warning(
@@ -241,14 +181,14 @@ if "X Rating" not in df.columns:
     st.error(
         "A coluna X Rating não foi calculada."
     )
-    st.write("Colunas recebidas:", list(df.columns))
+    st.write(
+        "Colunas recebidas:",
+        list(df.columns)
+    )
     st.stop()
 
 
-# -------------------------
-# ORDENAR RANKING
-# -------------------------
-
+# Ordenar ranking
 df = df.sort_values(
     "X Rating",
     ascending=False
@@ -260,10 +200,6 @@ df.insert(
     range(1, len(df) + 1)
 )
 
-
-# -------------------------
-# MOSTRAR RESULTADOS
-# -------------------------
 
 display_cols = [
     col
@@ -278,13 +214,16 @@ display_cols = [
     if col in df.columns
 ]
 
+
 st.subheader(
-    f"Ranking — {len(df)} jogadores"
+    f"Ranking — {len(df)} registos"
 )
 
 st.caption(
     f"Época {season_name} | "
-    f"Equipa: {selected_team if 'selected_team' in locals() else 'Todas'}"
+    f"Equipa: {selected_team} | "
+    f"Competições: "
+    f"{'Regular Season + Playoffs' if include_playoffs else 'Regular Season'}"
 )
 
 st.dataframe(
@@ -299,10 +238,7 @@ st.dataframe(
 )
 
 
-# -------------------------
-# EXPORTAR CSV
-# -------------------------
-
+# Exportar CSV
 csv = df[display_cols].to_csv(
     index=False
 ).encode("utf-8-sig")
@@ -315,12 +251,7 @@ st.download_button(
 )
 
 
-# -------------------------
-# EXPLICAÇÃO
-# -------------------------
-
 with st.expander("Sobre o cálculo e limitações"):
-
     st.markdown(
         """
         **Fórmula X Rating:**
@@ -328,36 +259,42 @@ with st.expander("Sobre o cálculo e limitações"):
         PTS/100 poss + TRB/100 poss + AST/100 poss
         + STL/100 poss + BLK/100 poss − TOV/100 poss.
 
-        **Temporadas:**
+        **Regular Season + Playoffs:**
 
-        Estão disponíveis as épocas desde 1977-78 até 2026-27.
-        A disponibilidade efetiva depende da existência de dados
-        publicados pelo Basketball-Reference.
+        Quando a opção Playoffs está ativa, os totais das duas
+        competições são somados antes de calcular os valores
+        por 100 posses.
+
+        O X Rating não é a média dos dois valores separados.
 
         **Equipas:**
 
-        Na opção Todas, os jogadores que mudaram de equipa
-        aparecem uma única vez, usando a linha TOT quando existe.
+        Os jogadores aparecem associados às equipas em que
+        efetivamente jogaram naquela época.
 
-        Ao selecionar uma equipa, são utilizadas as estatísticas
-        específicas desse jogador nessa equipa.
+        Um jogador que tenha representado duas equipas aparece
+        em duas linhas, uma por equipa.
+
+        As linhas agregadas 2TM, 3TM, TOT, etc. são excluídas.
+
+        **Minutos:**
+
+        Os minutos apresentados correspondem à soma dos minutos
+        de Regular Season e Playoffs quando ambas as competições
+        estão incluídas.
 
         **Rookies:**
 
         A identificação é feita através da lista de rookies
         publicada pelo Basketball-Reference.
 
-        **Playoffs:**
-
-        Quando incluídos, os resultados de Regular Season e
-        Playoffs são apresentados separadamente.
-
         **Limitações:**
 
-        O ranking histórico de carreira ainda necessita de
-        implementação e validação.
+        A estimativa de posses é calculada a partir dos totais
+        e dos valores por 100 posses publicados pelo
+        Basketball-Reference.
 
-        As estatísticas antigas que não existem não são
+        As estatísticas históricas inexistentes não são
         preenchidas artificialmente com zero.
         """
     )
