@@ -22,22 +22,17 @@ STAT_COLUMNS = ["PTS", "TRB", "AST", "STL", "BLK", "TOV"]
 
 
 def _fix_encoding(value) -> str:
-    """Corrige nomes com problemas comuns de codificação."""
-
     if pd.isna(value):
         return ""
 
     text = str(value)
 
-    markers = ("Ã", "Â", "Ä", "Å", "â", "�")
-
-    if any(marker in text for marker in markers):
+    if any(marker in text for marker in ("Ã", "Â", "Ä", "Å", "â", "�")):
         for encoding in ("cp1252", "latin-1"):
             try:
                 fixed = text.encode(encoding).decode("utf-8")
-                if fixed.count("�") <= text.count("�"):
-                    text = fixed
-                    break
+                text = fixed
+                break
             except (UnicodeEncodeError, UnicodeDecodeError):
                 continue
 
@@ -51,10 +46,7 @@ def _normalise_player_name(value) -> str:
 
 
 def _find_table(html: str, table_id: str):
-    """Procura uma tabela no HTML normal ou nos comentários HTML."""
-
     soup = BeautifulSoup(html, "html.parser")
-
     table = soup.find("table", id=table_id)
 
     if table is None:
@@ -70,16 +62,20 @@ def _find_table(html: str, table_id: str):
     if table is None:
         available = []
 
-        for source in [soup] + [
-            BeautifulSoup(str(comment), "html.parser")
-            for comment in soup.find_all(
-                string=lambda text: isinstance(text, Comment)
+        sources = [soup]
+
+        for comment in soup.find_all(
+            string=lambda text: isinstance(text, Comment)
+        ):
+            sources.append(
+                BeautifulSoup(str(comment), "html.parser")
             )
-        ]:
+
+        for source in sources:
             available.extend(
-                table.get("id")
-                for table in source.find_all("table")
-                if table.get("id")
+                item.get("id")
+                for item in source.find_all("table")
+                if item.get("id")
             )
 
         raise RuntimeError(
@@ -118,8 +114,6 @@ def _request_page(url: str):
         )
 
     response.raise_for_status()
-
-    # As páginas do Basketball-Reference utilizam UTF-8.
     response.encoding = "utf-8"
 
     return response
@@ -162,15 +156,9 @@ def _get_table(
 
 
 def load_rookie_names(season: int) -> set[str]:
-    """
-    Obtém os rookies da época através da página de rookies
-    do Basketball-Reference.
-    """
-
     url = f"{BASE}/leagues/NBA_{season}_rookies.html"
 
     response = _request_page(url)
-
     soup = BeautifulSoup(response.text, "html.parser")
 
     tables = list(soup.find_all("table"))
@@ -181,7 +169,6 @@ def load_rookie_names(season: int) -> set[str]:
         comment_soup = BeautifulSoup(str(comment), "html.parser")
         tables.extend(comment_soup.find_all("table"))
 
-    # Dar prioridade aos identificadores habituais.
     tables.sort(
         key=lambda table: (
             0 if table.get("id") in (
@@ -216,8 +203,8 @@ def load_rookie_names(season: int) -> set[str]:
             continue
 
     raise RuntimeError(
-        f"Não foi possível encontrar a lista de rookies da época "
-        f"{season}. A página consultada foi {url}."
+        f"Não foi possível encontrar a lista de rookies "
+        f"da época {season}. Página consultada: {url}"
     )
 
 
@@ -249,39 +236,34 @@ def _prepare_competition(
             inplace=True
         )
 
-    # Consolidar jogadores que representaram várias equipas.
-    def consolidate(frame):
-        if "Tm" not in frame.columns:
-            return frame.drop_duplicates(
-                subset=["Player"],
-                keep="last"
-            )
+        if "Tm" in frame.columns:
+            frame["Tm"] = frame["Tm"].astype(str).str.strip()
 
-        has_tot = set(
-            frame.loc[frame["Tm"].eq("TOT"), "Player"]
-        )
+    # IMPORTANTE:
+    # Mantemos as linhas das equipas e a linha TOT.
+    # Assim, os jogadores transferidos podem aparecer
+    # individualmente em cada equipa.
 
-        frame = frame[
-            ~(
-                frame["Player"].isin(has_tot)
-                & frame["Tm"].ne("TOT")
-            )
-        ]
-
-        return frame.drop_duplicates(
-            subset=["Player"],
-            keep="last"
-        )
-
-    totals = consolidate(totals)
-    per100 = consolidate(per100)
+    if "Tm" in totals.columns and "Tm" in per100.columns:
+        merge_keys = ["Player", "Tm"]
+    else:
+        merge_keys = ["Player"]
 
     merged = totals.merge(
         per100,
-        on="Player",
+        on=merge_keys,
         suffixes=("_total", "_rate"),
         how="inner"
     )
+
+    # Garantir que a coluna Tm está disponível.
+    if "Tm" not in merged.columns:
+        if "Tm_total" in merged.columns:
+            merged["Tm"] = merged["Tm_total"]
+        elif "Tm_rate" in merged.columns:
+            merged["Tm"] = merged["Tm_rate"]
+        else:
+            merged["Tm"] = "—"
 
     # Recuperar informação geral dos jogadores.
     for col in ["MP", "G", "Age"]:
@@ -381,10 +363,5 @@ def load_season(
         ignore_index=True,
         sort=False
     )
-
-    if "Tm_total" in combined.columns:
-        combined["Tm"] = combined["Tm_total"]
-    elif "Tm" not in combined.columns:
-        combined["Tm"] = "—"
 
     return combined
