@@ -1,4 +1,3 @@
-
 from __future__ import annotations
 
 import re
@@ -25,11 +24,12 @@ def _find_table(html: str, table_id: str):
     """Procura uma tabela, incluindo tabelas dentro de comentários HTML."""
 
     soup = BeautifulSoup(html, "html.parser")
-
     table = soup.find("table", id=table_id)
 
     if table is None:
-        for comment in soup.find_all(string=lambda text: isinstance(text, Comment)):
+        for comment in soup.find_all(
+            string=lambda text: isinstance(text, Comment)
+        ):
             comment_soup = BeautifulSoup(str(comment), "html.parser")
             table = comment_soup.find("table", id=table_id)
 
@@ -43,9 +43,19 @@ def _find_table(html: str, table_id: str):
             if t.get("id")
         ]
 
+        for comment in soup.find_all(
+            string=lambda text: isinstance(text, Comment)
+        ):
+            comment_soup = BeautifulSoup(str(comment), "html.parser")
+            available.extend(
+                t.get("id")
+                for t in comment_soup.find_all("table")
+                if t.get("id")
+            )
+
         raise RuntimeError(
             f"Tabela '{table_id}' não encontrada. "
-            f"Tabelas disponíveis: {available}"
+            f"Tabelas disponíveis: {sorted(set(available))}"
         )
 
     return table
@@ -89,16 +99,29 @@ def _get_table(
 
     response.raise_for_status()
 
-    # IDs reais das tabelas no Basketball-Reference
+    # O Basketball-Reference pode utilizar IDs diferentes
+    # nas páginas de Regular Season e Playoffs.
     if table_type == "per_poss":
-        table_id = "per_poss"
+        possible_ids = ["per_poss", "per_poss_stats"]
     else:
-        table_id = "totals_stats"
+        possible_ids = ["totals_stats", "totals"]
 
-    table = _find_table(response.text, table_id)
+    last_error = None
 
-    return _clean_columns(
-        pd.read_html(StringIO(str(table)))[0]
+    for table_id in possible_ids:
+        try:
+            table = _find_table(response.text, table_id)
+
+            return _clean_columns(
+                pd.read_html(StringIO(str(table)))[0]
+            )
+
+        except RuntimeError as exc:
+            last_error = exc
+
+    raise RuntimeError(
+        f"Não foi encontrada a tabela {table_type} "
+        f"na página {url}. {last_error}"
     )
 
 
@@ -138,7 +161,7 @@ def _prepare_competition(
             inplace=True
         )
 
-    # Eliminar linhas repetidas de jogadores que mudaram de equipa.
+    # Consolidar jogadores que representaram várias equipas.
     def consolidate(frame):
         if "Tm" not in frame.columns:
             return frame.drop_duplicates(
@@ -172,7 +195,7 @@ def _prepare_competition(
         how="inner"
     )
 
-    # Recuperar informação geral do jogador.
+    # Recuperar informação geral dos jogadores.
     for col in ["MP", "G", "Age"]:
         total_col = f"{col}_total"
         rate_col = f"{col}_rate"
@@ -216,8 +239,11 @@ def _prepare_competition(
                 errors="coerce"
             )
 
-    # Calcular o X Rating.
-    required = [f"{stat}_per100" for stat in STAT_COLUMNS]
+    # Exigir todas as estatísticas para calcular o X Rating.
+    required = [
+        f"{stat}_per100"
+        for stat in STAT_COLUMNS
+    ]
 
     merged = merged.dropna(subset=required)
 
