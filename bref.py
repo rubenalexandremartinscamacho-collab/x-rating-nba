@@ -1,3 +1,4 @@
+
 from __future__ import annotations
 
 import re
@@ -9,21 +10,31 @@ import requests
 from bs4 import BeautifulSoup, Comment
 
 BASE = "https://www.basketball-reference.com"
+
 HEADERS = {
     "User-Agent": (
-        "Mozilla/5.0 (compatible; XRatingNBA/0.1; educational personal project; "
-        "+https://github.com/)"
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36"
     )
 }
 
 STAT_COLUMNS = ["PTS", "TRB", "AST", "STL", "BLK", "TOV"]
 
 
-def _find_table(html, table_id):
-    html = html.replace("<!--", "").replace("-->", "")
+def _find_table(html: str, table_id: str):
+    """Procura uma tabela, incluindo tabelas dentro de comentários HTML."""
 
     soup = BeautifulSoup(html, "html.parser")
+
     table = soup.find("table", id=table_id)
+
+    if table is None:
+        for comment in soup.find_all(string=lambda text: isinstance(text, Comment)):
+            comment_soup = BeautifulSoup(str(comment), "html.parser")
+            table = comment_soup.find("table", id=table_id)
+
+            if table is not None:
+                break
 
     if table is None:
         available = [
@@ -31,96 +42,184 @@ def _find_table(html, table_id):
             for t in soup.find_all("table")
             if t.get("id")
         ]
+
         raise RuntimeError(
             f"Tabela '{table_id}' não encontrada. "
             f"Tabelas disponíveis: {available}"
         )
 
     return table
-    
+
+
 def _clean_columns(df: pd.DataFrame) -> pd.DataFrame:
     df = df.copy()
+
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = [str(col[-1]) for col in df.columns]
-    df.columns = [re.sub(r"\s+", " ", str(c)).strip() for c in df.columns]
+
+    df.columns = [
+        re.sub(r"\s+", " ", str(col)).strip()
+        for col in df.columns
+    ]
+
     return df
 
 
-def _get_table(season: int, competition: str, table_type: str) -> pd.DataFrame:
-    # competition: "leagues" para regular season, "playoffs" para playoffs
+def _get_table(
+    season: int,
+    competition: str,
+    table_type: str
+) -> pd.DataFrame:
+
     suffix = "per_poss" if table_type == "per_poss" else "totals"
+
     url = f"{BASE}/{competition}/NBA_{season}_{suffix}.html"
-    response = requests.get(url, headers=HEADERS, timeout=30)
+
+    response = requests.get(
+        url,
+        headers=HEADERS,
+        timeout=30
+    )
+
     if response.status_code == 429:
-        raise RuntimeError("O Basketball-Reference limitou os pedidos (HTTP 429). Tenta mais tarde.")
+        raise RuntimeError(
+            "O Basketball-Reference limitou os pedidos (HTTP 429). "
+            "Tenta novamente mais tarde."
+        )
+
     response.raise_for_status()
-    table_id = "per_poss_stats" if table_type == "per_poss" else "totals_stats"
-    return _clean_columns(_find_table(response.text, table_id))
+
+    # IDs reais das tabelas no Basketball-Reference
+    if table_type == "per_poss":
+        table_id = "per_poss"
+    else:
+        table_id = "totals_stats"
+
+    table = _find_table(response.text, table_id)
+
+    return _clean_columns(
+        pd.read_html(StringIO(str(table)))[0]
+    )
 
 
 def _normalise_player_name(value) -> str:
-    return re.sub(r"\s+", " ", str(value).replace("*", "")).strip()
+    return re.sub(
+        r"\s+",
+        " ",
+        str(value).replace("*", "")
+    ).strip()
 
 
-def _prepare_competition(season: int, competition: str) -> pd.DataFrame:
+def _prepare_competition(
+    season: int,
+    competition: str
+) -> pd.DataFrame:
+
     per100 = _get_table(season, competition, "per_poss")
+
+    time.sleep(3)
+
     totals = _get_table(season, competition, "totals")
-    time.sleep(3.2)  # respeita o limite aproximado de pedidos do site
 
     for frame in (per100, totals):
         if "Player" not in frame.columns:
-            raise RuntimeError("A tabela recebida não contém a coluna Player.")
-        frame["Player"] = frame["Player"].map(_normalise_player_name)
+            raise RuntimeError(
+                "A tabela recebida não contém a coluna Player."
+            )
+
+        frame["Player"] = frame["Player"].map(
+            _normalise_player_name
+        )
+
         frame.dropna(subset=["Player"], inplace=True)
-        frame = frame[frame["Player"].ne("Player")]
 
-    # As linhas TOT representam o total de um jogador que mudou de equipa.
-    # Se não existir TOT, mantemos a linha da equipa (a tabela normalmente lista
-    # também uma linha consolidada para jogadores trocados).
-    if "Tm" in totals.columns:
-        has_tot = set(totals.loc[totals["Tm"].eq("TOT"), "Player"])
-        totals = totals[(totals["Tm"].ne("TOT")) | totals["Player"].isin(has_tot)]
-    if "Tm" in per100.columns:
-        has_tot = set(per100.loc[per100["Tm"].eq("TOT"), "Player"])
-        per100 = per100[(per100["Tm"].ne("TOT")) | per100["Player"].isin(has_tot)]
+        frame.drop(
+            frame[frame["Player"].eq("Player")].index,
+            inplace=True
+        )
 
-    merged = totals.merge(per100, on="Player", suffixes=("_total", "_rate"), how="inner")
+    # Eliminar linhas repetidas de jogadores que mudaram de equipa.
+    def consolidate(frame):
+        if "Tm" not in frame.columns:
+            return frame.drop_duplicates(
+                subset=["Player"],
+                keep="last"
+            )
+
+        has_tot = set(
+            frame.loc[frame["Tm"].eq("TOT"), "Player"]
+        )
+
+        frame = frame[
+            ~(
+                frame["Player"].isin(has_tot)
+                & frame["Tm"].ne("TOT")
+            )
+        ]
+
+        return frame.drop_duplicates(
+            subset=["Player"],
+            keep="last"
+        )
+
+    totals = consolidate(totals)
+    per100 = consolidate(per100)
+
+    merged = totals.merge(
+        per100,
+        on="Player",
+        suffixes=("_total", "_rate"),
+        how="inner"
+    )
+
+    # Recuperar informação geral do jogador.
     for col in ["MP", "G", "Age"]:
         total_col = f"{col}_total"
         rate_col = f"{col}_rate"
+
         if total_col in merged.columns:
-            merged[col] = pd.to_numeric(merged[total_col], errors="coerce")
+            merged[col] = pd.to_numeric(
+                merged[total_col],
+                errors="coerce"
+            )
         elif rate_col in merged.columns:
-            merged[col] = pd.to_numeric(merged[rate_col], errors="coerce")
+            merged[col] = pd.to_numeric(
+                merged[rate_col],
+                errors="coerce"
+            )
 
-    # As taxas per 100 são multiplicadas por posses estimadas, inferidas a partir
-    # dos pontos totais e da taxa PTS/100 (arredondada pelo Basketball-Reference).
-    # Este método é uma aproximação e será substituído por uma agregação de
-    # posses validada na versão histórica.
-    pts_total_col = "PTS_total" if "PTS_total" in merged.columns else "PTS_x"
-    pts_rate_col = "PTS_rate" if "PTS_rate" in merged.columns else "PTS_y"
-    if pts_total_col not in merged.columns or pts_rate_col not in merged.columns:
-        raise RuntimeError("Não foi possível identificar PTS totais e PTS por 100 posses.")
-
-    pts_total = pd.to_numeric(merged[pts_total_col], errors="coerce")
-    pts_rate = pd.to_numeric(merged[pts_rate_col], errors="coerce")
-    merged["_poss_est"] = (pts_total / pts_rate * 100).where(pts_rate > 0)
-
+    # Ler as estatísticas por 100 posses.
     rate_name_map = {
-        "PTS": ["PTS_rate", "PTS_y", "PTS"],
-        "TRB": ["TRB_rate", "TRB_y", "TRB"],
-        "AST": ["AST_rate", "AST_y", "AST"],
-        "STL": ["STL_rate", "STL_y", "STL"],
-        "BLK": ["BLK_rate", "BLK_y", "BLK"],
-        "TOV": ["TOV_rate", "TOV_y", "TOV"],
+        "PTS": ["PTS_rate", "PTS_y"],
+        "TRB": ["TRB_rate", "TRB_y"],
+        "AST": ["AST_rate", "AST_y"],
+        "STL": ["STL_rate", "STL_y"],
+        "BLK": ["BLK_rate", "BLK_y"],
+        "TOV": ["TOV_rate", "TOV_y"],
     }
 
     for stat, candidates in rate_name_map.items():
-        col = next((candidate for candidate in candidates if candidate in merged.columns), None)
+        col = next(
+            (
+                candidate
+                for candidate in candidates
+                if candidate in merged.columns
+            ),
+            None
+        )
+
         if col is None:
             merged[f"{stat}_per100"] = pd.NA
         else:
-            merged[f"{stat}_per100"] = pd.to_numeric(merged[col], errors="coerce")
+            merged[f"{stat}_per100"] = pd.to_numeric(
+                merged[col],
+                errors="coerce"
+            )
+
+    # Calcular o X Rating.
+    required = [f"{stat}_per100" for stat in STAT_COLUMNS]
+
+    merged = merged.dropna(subset=required)
 
     merged["X Rating"] = (
         merged["PTS_per100"]
@@ -130,25 +229,49 @@ def _prepare_competition(season: int, competition: str) -> pd.DataFrame:
         + merged["BLK_per100"]
         - merged["TOV_per100"]
     )
-    merged["Competition"] = "Regular Season" if competition == "leagues" else "Playoffs"
+
+    merged["Competition"] = (
+        "Regular Season"
+        if competition == "leagues"
+        else "Playoffs"
+    )
+
     return merged
 
 
-def load_season(season: int, include_playoffs: bool = True) -> pd.DataFrame:
-    frames = [_prepare_competition(season, "leagues")]
+def load_season(
+    season: int,
+    include_playoffs: bool = True
+) -> pd.DataFrame:
+
+    frames = [
+        _prepare_competition(season, "leagues")
+    ]
+
     if include_playoffs:
+        time.sleep(3)
+
         try:
-            frames.append(_prepare_competition(season, "playoffs"))
+            frames.append(
+                _prepare_competition(season, "playoffs")
+            )
+
         except requests.HTTPError as exc:
-            # Uma época sem tabela de playoffs pode não ter jogos ou não ter página.
-            if getattr(exc.response, "status_code", None) not in (404, 403):
+            if getattr(exc.response, "status_code", None) not in (
+                403,
+                404
+            ):
                 raise
 
-    combined = pd.concat(frames, ignore_index=True, sort=False)
-    # Na versão inicial, as linhas de playoffs e regular season são apresentadas
-    # separadamente. A agregação correta de carreira será feita na fase histórica.
+    combined = pd.concat(
+        frames,
+        ignore_index=True,
+        sort=False
+    )
+
     if "Tm_total" in combined.columns:
         combined["Tm"] = combined["Tm_total"]
     elif "Tm" not in combined.columns:
         combined["Tm"] = "—"
+
     return combined
