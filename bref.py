@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 import time
+import unicodedata
 from io import StringIO
 
 import pandas as pd
@@ -20,10 +21,40 @@ HEADERS = {
 STAT_COLUMNS = ["PTS", "TRB", "AST", "STL", "BLK", "TOV"]
 
 
+def _fix_encoding(value) -> str:
+    """Corrige nomes com problemas comuns de codificação."""
+
+    if pd.isna(value):
+        return ""
+
+    text = str(value)
+
+    markers = ("Ã", "Â", "Ä", "Å", "â", "�")
+
+    if any(marker in text for marker in markers):
+        for encoding in ("cp1252", "latin-1"):
+            try:
+                fixed = text.encode(encoding).decode("utf-8")
+                if fixed.count("�") <= text.count("�"):
+                    text = fixed
+                    break
+            except (UnicodeEncodeError, UnicodeDecodeError):
+                continue
+
+    return unicodedata.normalize("NFC", text)
+
+
+def _normalise_player_name(value) -> str:
+    text = _fix_encoding(value)
+    text = text.replace("*", "")
+    return re.sub(r"\s+", " ", text).strip()
+
+
 def _find_table(html: str, table_id: str):
-    """Procura uma tabela, incluindo tabelas dentro de comentários HTML."""
+    """Procura uma tabela no HTML normal ou nos comentários HTML."""
 
     soup = BeautifulSoup(html, "html.parser")
+
     table = soup.find("table", id=table_id)
 
     if table is None:
@@ -37,20 +68,18 @@ def _find_table(html: str, table_id: str):
                 break
 
     if table is None:
-        available = [
-            t.get("id")
-            for t in soup.find_all("table")
-            if t.get("id")
-        ]
+        available = []
 
-        for comment in soup.find_all(
-            string=lambda text: isinstance(text, Comment)
-        ):
-            comment_soup = BeautifulSoup(str(comment), "html.parser")
+        for source in [soup] + [
+            BeautifulSoup(str(comment), "html.parser")
+            for comment in soup.find_all(
+                string=lambda text: isinstance(text, Comment)
+            )
+        ]:
             available.extend(
-                t.get("id")
-                for t in comment_soup.find_all("table")
-                if t.get("id")
+                table.get("id")
+                for table in source.find_all("table")
+                if table.get("id")
             )
 
         raise RuntimeError(
@@ -75,16 +104,7 @@ def _clean_columns(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-def _get_table(
-    season: int,
-    competition: str,
-    table_type: str
-) -> pd.DataFrame:
-
-    suffix = "per_poss" if table_type == "per_poss" else "totals"
-
-    url = f"{BASE}/{competition}/NBA_{season}_{suffix}.html"
-
+def _request_page(url: str):
     response = requests.get(
         url,
         headers=HEADERS,
@@ -99,8 +119,24 @@ def _get_table(
 
     response.raise_for_status()
 
-    # O Basketball-Reference pode utilizar IDs diferentes
-    # nas páginas de Regular Season e Playoffs.
+    # As páginas do Basketball-Reference utilizam UTF-8.
+    response.encoding = "utf-8"
+
+    return response
+
+
+def _get_table(
+    season: int,
+    competition: str,
+    table_type: str
+) -> pd.DataFrame:
+
+    suffix = "per_poss" if table_type == "per_poss" else "totals"
+
+    url = f"{BASE}/{competition}/NBA_{season}_{suffix}.html"
+
+    response = _request_page(url)
+
     if table_type == "per_poss":
         possible_ids = ["per_poss", "per_poss_stats"]
     else:
@@ -125,12 +161,64 @@ def _get_table(
     )
 
 
-def _normalise_player_name(value) -> str:
-    return re.sub(
-        r"\s+",
-        " ",
-        str(value).replace("*", "")
-    ).strip()
+def load_rookie_names(season: int) -> set[str]:
+    """
+    Obtém os rookies da época através da página de rookies
+    do Basketball-Reference.
+    """
+
+    url = f"{BASE}/leagues/NBA_{season}_rookies.html"
+
+    response = _request_page(url)
+
+    soup = BeautifulSoup(response.text, "html.parser")
+
+    tables = list(soup.find_all("table"))
+
+    for comment in soup.find_all(
+        string=lambda text: isinstance(text, Comment)
+    ):
+        comment_soup = BeautifulSoup(str(comment), "html.parser")
+        tables.extend(comment_soup.find_all("table"))
+
+    # Dar prioridade aos identificadores habituais.
+    tables.sort(
+        key=lambda table: (
+            0 if table.get("id") in (
+                "rookies",
+                "rookies_stats",
+                "per_game_stats"
+            ) else 1
+        )
+    )
+
+    for table in tables:
+        try:
+            df = _clean_columns(
+                pd.read_html(StringIO(str(table)))[0]
+            )
+
+            if "Player" not in df.columns:
+                continue
+
+            names = {
+                _normalise_player_name(name)
+                for name in df["Player"].dropna()
+            }
+
+            names.discard("")
+            names.discard("Player")
+
+            if names:
+                return names
+
+        except (ValueError, KeyError):
+            continue
+
+    raise RuntimeError(
+        f"Não foi possível encontrar a lista de rookies da época "
+        f"{season}. A página consultada foi {url}."
+    )
 
 
 def _prepare_competition(
@@ -211,7 +299,7 @@ def _prepare_competition(
                 errors="coerce"
             )
 
-    # Ler as estatísticas por 100 posses.
+    # Estatísticas por 100 posses.
     rate_name_map = {
         "PTS": ["PTS_rate", "PTS_y"],
         "TRB": ["TRB_rate", "TRB_y"],
@@ -239,7 +327,6 @@ def _prepare_competition(
                 errors="coerce"
             )
 
-    # Exigir todas as estatísticas para calcular o X Rating.
     required = [
         f"{stat}_per100"
         for stat in STAT_COLUMNS
